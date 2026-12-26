@@ -38,7 +38,7 @@ MW_COL = {
 }
 DATE_COL = {
     "reservert": "Dato for når Statnett reserverte kapasitet til kunden",
-    "ko": "Dato - moden bestilling fra sluttkunde",
+    "ko": ("Dato - moden søknad fra sluttkunde", "Dato - moden bestilling fra sluttkunde"),  # renamed by Statnett Nov 2026
     "tilbaketrukket": "Dato - tilbaketrukket kapasitet",
     "tilknyttet": "Dato - tilknyttet kapasitet",
 }
@@ -60,13 +60,18 @@ def load_rows(data_dir: Path):
     frames = []
     for key, (folder, label) in LISTS.items():
         for f in sorted(glob.glob(str(data_dir / folder / "*.csv"))):
-            df = pd.read_csv(f)
+            try:
+                df = pd.read_csv(f)
+            except pd.errors.EmptyDataError:
+                log(f"WARNING: {f} is empty – skipped")
+                continue
             df.columns = [c.lstrip("﻿") for c in df.columns]
             kategori = "Produksjon" if "Produksjon" in Path(f).stem else "Forbruk"
             df["_liste"] = key
             df["_kategori"] = kategori
             df["_mw"] = pd.to_numeric(df[MW_COL[key]], errors="coerce").fillna(0)
-            df["_dato"] = df.get(DATE_COL[key], "")
+            dcols = DATE_COL[key] if isinstance(DATE_COL[key], tuple) else (DATE_COL[key],)
+            df["_dato"] = next((df[c] for c in dcols if c in df.columns), "")
             if "Prisområde" in df.columns:
                 for s, p in zip(df["Stasjon for tilknytning i transmisjonsnettet"], df["Prisområde"]):
                     if isinstance(p, str) and p.startswith("NO"):
@@ -75,12 +80,14 @@ def load_rows(data_dir: Path):
     all_df = pd.concat(frames, ignore_index=True)
     if "Prisområde" not in all_df.columns:
         all_df["Prisområde"] = None
+    all_df["_pa_src"] = "statnett"
     inferred = 0
     for i, r in all_df.iterrows():
         p = r.get("Prisområde")
         if not (isinstance(p, str) and p.startswith("NO")):
             s = r["Stasjon for tilknytning i transmisjonsnettet"]
             all_df.at[i, "Prisområde"] = station_area.get(s) or STATION_FALLBACK.get(s) or "Ukjent"
+            all_df.at[i, "_pa_src"] = "inferred"
             inferred += 1
     rows = []
     for _, r in all_df.iterrows():
@@ -98,6 +105,7 @@ def load_rows(data_dir: Path):
             "st": g("Stasjon for tilknytning i transmisjonsnettet"), "op": g("Områdeplan"), "pa": g("Prisområde"),
             "kunde": g("Statnetts kunde"), "slutt": g("Sluttkunde"), "n": g("Næringstype"),
             "mw": round(float(r["_mw"]), 2), "d": g("_dato"), "ansv": g("Kunde og tilknytningsansvarlig"), "x": extra,
+            "pa_src": g("_pa_src"),
         })
     return rows, inferred
 
@@ -134,6 +142,7 @@ def history(data_dir: str, current_rows: list[dict]):
                          capture_output=True, text=True, check=True).stdout.split("\n")
     commits = [l.split() for l in out if l.strip()]
     first_seen: dict[str, str] = {}
+    station_area: dict[str, str] = {}
     last_row: dict[str, dict] = {}
     last_seen: dict[str, str] = {}
     gone_since: dict[str, str] = {}
@@ -144,6 +153,7 @@ def history(data_dir: str, current_rows: list[dict]):
         if rows is None:
             continue
         keys = set()
+        present = {r["l"] for r in rows}  # a list that is empty in a snapshot (scrape glitch) is unknown, not emptied
         for r in rows:
             k = key_of(r)
             keys.add(k)
@@ -154,8 +164,10 @@ def history(data_dir: str, current_rows: list[dict]):
             last_row[k] = r
             last_seen[k] = d
             gone_since.pop(k, None)
+            if r["pa"].startswith("NO") and r.get("pa_src") != "inferred":
+                station_area[r["st"]] = r["pa"]
         for k in list(last_seen):
-            if k not in keys and k not in gone_since:
+            if k not in keys and k not in gone_since and k.split("|", 1)[0] in present:
                 gone_since[k] = d
         seen_any = True
     current = {key_of(r) for r in current_rows}
@@ -170,12 +182,29 @@ def history(data_dir: str, current_rows: list[dict]):
         r["ls"] = last_seen[k]
         r["gs"] = d
         gone.append(r)
-    return gone, len(commits)
+    return gone, len(commits), station_area
 
 
 def project(lon, lat):
     import math
     return (lon - 15.0) * math.cos(math.radians(lat)), lat
+
+
+def point_in_zones(zones: dict, px: float, py: float) -> str | None:
+    """Which price area (projected polygons from load_geo) contains the projected point."""
+    for name, polys in zones.items():
+        for ring in polys:
+            inside = False
+            j = len(ring) - 1
+            for i in range(len(ring)):
+                xi, yi = ring[i]
+                xj, yj = ring[j]
+                if (yi > py) != (yj > py) and px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi:
+                    inside = not inside
+                j = i
+            if inside:
+                return name
+    return None
 
 
 def load_geo(path: Path):
@@ -213,12 +242,26 @@ def main():
     except Exception as e:  # noqa: BLE001
         log(f"stations unavailable ({e}); building without station layer")
     try:
-        gone, ncommits = history(args.data, rows)
+        gone, ncommits, hist_area = history(args.data, rows)
     except Exception as e:  # noqa: BLE001
         log(f"history unavailable ({e}); building without change tracking")
-        gone, ncommits = [], 0
+        gone, ncommits, hist_area = [], 0, {}
         for r in rows:
             r["fs"] = ""
+    # Prisområde fallbacks for lists that no longer carry it: earlier snapshots, then station geometry
+    fixed = 0
+    for r in rows + gone:
+        if r["pa"] == "Ukjent":
+            pa = hist_area.get(r["st"])
+            if not pa and r["st"] in stations:
+                pa = point_in_zones(zones, stations[r["st"]][0], stations[r["st"]][1])
+            if pa:
+                r["pa"] = pa
+                fixed += 1
+    if fixed:
+        log(f"prisområde recovered for {fixed} rows from history/geometry")
+    for r in rows + gone:
+        r.pop("pa_src", None)
     try:
         snap = subprocess.run(["git", "log", "-1", "--format=%cd", "--date=short", "--", args.data],
                               capture_output=True, text=True, check=True).stdout.strip() or str(date.today())
