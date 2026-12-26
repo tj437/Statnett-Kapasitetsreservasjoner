@@ -108,6 +108,12 @@ def main():
         old_header, old_rows = read_csv_text(old_text)
         entry["old"] = len(old_rows)
 
+        if not new_rows and old_rows:
+            entry.update({"status": "emptied"})
+            summary["tables"].append(entry)
+            total_alerts += 1
+            report.append(f"## {rel}\n\n**Tabellen er tom** ({len(old_rows)} → 0 rader). Statnett har trolig endret rapporten; se loggen.\n")
+            continue
         if old_header != new_header:
             entry.update({"status": "schema_changed", "old_header": old_header, "new_header": new_header})
             summary["tables"].append(entry)
@@ -190,7 +196,8 @@ def main():
         f"{Path(t['table']).stem}: +{t.get('alert_added', 0)}/-{t.get('alert_removed', 0)}/~{t.get('alert_changed', 0)}"
         for t in summary["tables"] if t.get("status") == "ok" and
         (t.get("alert_added") or t.get("alert_removed") or t.get("alert_changed"))
-    ) or ("kolonner endret" if any(t.get("status") == "schema_changed" for t in summary["tables"]) else "ingen endringer")
+    ) or ("tom tabell" if any(t.get("status") == "emptied" for t in summary["tables"]) else
+          "kolonner endret" if any(t.get("status") == "schema_changed" for t in summary["tables"]) else "ingen endringer")
     gh_out = os.environ.get("GITHUB_OUTPUT")
     if gh_out:
         with open(gh_out, "a", encoding="utf-8") as f:
