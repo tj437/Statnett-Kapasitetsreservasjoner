@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import difflib
 import csv
 import json
 import re
@@ -281,9 +282,76 @@ class PublicReport:
                     "filter_configs": [report_fc, page_fc, c.get("filterConfig")],
                 }
 
+    def schema(self) -> dict[str, set[str]]:
+        """entity name -> set of column/measure names, from the dataset's conceptual schema."""
+        if getattr(self, "_schema", None) is None:
+            u = f"{self.cluster}/public/reports/conceptualschema"
+            resp = self.s.post(u, headers=self._headers(),
+                               data=json.dumps({"modelIds": [self.models[0].get("id")]}), timeout=120)
+            resp.raise_for_status()
+            ents: dict[str, set[str]] = {}
+            for sch in resp.json().get("schemas", []):
+                for e in sch.get("schema", {}).get("Entities", []):
+                    ents[e["Name"]] = {p["Name"] for p in e.get("Properties", [])}
+            self._schema = ents
+            if self.debug_dir:
+                (self.debug_dir / f"{self.name}__conceptualschema.json").write_text(resp.text, encoding="utf-8")
+        return self._schema
+
+    def resolve_columns(self, q: dict) -> dict:
+        """Statnett renames dataset columns without updating the report's stored filters
+        (e.g. 'Behandles av Statnett' -> 'Behandles av Statnett?'). Power BI then answers
+        CouldNotResolveSemanticQueryDefinition. Check every column reference against the
+        live schema: remap a renamed column to its closest new name, drop a Where-condition
+        whose column has no counterpart, and fail if a Select column cannot be resolved."""
+        schema = self.schema()
+        alias_entity = {f["Name"]: f["Entity"] for f in q.get("From", [])}
+
+        def norm(x: str) -> str:
+            return re.sub(r"[^a-z0-9æøå]", "", x.lower())
+
+        def fix(node, unresolved: list):
+            if isinstance(node, list):
+                return [fix(x, unresolved) for x in node]
+            if isinstance(node, dict):
+                if "Property" in node and isinstance(node.get("Expression"), dict):
+                    src = node["Expression"].get("SourceRef", {}).get("Source")
+                    ent = alias_entity.get(src)
+                    cols = schema.get(ent) if ent else None
+                    prop = node["Property"]
+                    if cols is not None and prop not in cols:
+                        cand = [c for c in cols if norm(c) == norm(prop)] or \
+                               difflib.get_close_matches(prop, list(cols), n=1, cutoff=0.6)
+                        if cand:
+                            log(f"[{self.name}] column renamed: {ent}[{prop}] -> [{cand[0]}]")
+                            node = dict(node, Property=cand[0])
+                        else:
+                            unresolved.append(f"{ent}[{prop}]")
+                return {k: fix(v, unresolved) for k, v in node.items()}
+            return node
+
+        bad: list[str] = []
+        q["Select"] = fix(q["Select"], bad)
+        if bad:
+            raise RuntimeError(f"[{self.name}] columns no longer in the dataset: {bad} – Statnett has changed the report")
+        where = []
+        for w in q.get("Where", []):
+            bad = []
+            w2 = fix(w, bad)
+            if bad:
+                log(f"[{self.name}] WARNING: dropping filter on missing column(s) {bad}")
+            else:
+                where.append(w2)
+        if where:
+            q["Where"] = where
+        else:
+            q.pop("Where", None)
+        return q
+
     def run_query(self, visual: dict, max_rows: int) -> tuple[list[str], list[list]]:
         model = self.models[0]
         q, names = QueryBuilder().build(visual["visual"], visual["filter_configs"])
+        q = self.resolve_columns(q)
         n = len(q["Select"])
         body = {
             "version": "1.0.0",
@@ -319,6 +387,10 @@ def decode_dsr(resp: dict, q: dict, names: list[str]) -> tuple[list[str], list[l
         raise RuntimeError(f"querydata returned no results: {json.dumps(resp)[:400]}")
     data = results[0]["result"]["data"]
     dsr = data.get("dsr", {})
+    for shape in dsr.get("DataShapes", []) or []:
+        err = shape.get("odata.error")
+        if err:
+            raise RuntimeError(f"Power BI error {err.get('code')}: {(err.get('message') or {}).get('value')}")
     # descriptor Select: Value ("G0"/"M0") -> Name ("Saker.Saksnr.")
     desc_by_value = {d.get("Value"): d.get("Name") for d in data.get("descriptor", {}).get("Select", [])}
     friendly = {sel["Name"]: names[i] for i, sel in enumerate(q["Select"])}
@@ -434,6 +506,8 @@ def main():
                     f"debug/{name}__modelsAndExploration.json (visualType values)")
             for v in visuals:
                 header, rows = rep.run_query(v, max_rows)
+                if not header:
+                    raise RuntimeError(f"{v['page']} / {v['title']}: query returned no columns")
                 fname = out / name / f"{slug(v['page'])}__{slug(v['title'])}.csv"
                 write_csv(fname, header, rows)
                 written += 1
